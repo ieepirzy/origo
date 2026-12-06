@@ -23,8 +23,7 @@ Schema changes. On open, origo creates its schema, tables and indexes with
 ``IF NOT EXISTS`` (expand-only, idempotent) under an advisory lock, as the
 SQLite backend does for its file. It never drops or alters anything, so an
 older image of the host keeps working on what a newer one created. The
-database role needs ``CREATE`` on the database (the owner role a
-CloudNativePG cluster's ``-app`` secret carries has it).
+database role needs ``CREATE`` on the database (a database's owner has it).
 
 Concurrency. One connection guarded by a lock serves all threads of a
 process. Every single-use exchange (codes, refresh tokens, pending sign-ins,
