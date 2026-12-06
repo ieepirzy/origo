@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "origo"
-version = "0.8.0"
+version = "0.9.0"
 description = "Drop-in OAuth 2.1 provider for servers. Developed originally for custom/private MCP servers. Works with FastMCP, FastAPI, and the raw MCP SDK."
 authors = [
   { name = "ieepirzy", email = "nervy_colder_1m@icloud.com" }
@@ -37,9 +37,12 @@ classifiers = [
 # 2.12.0 exactly.
 fastmcp = ["fastmcp>=2.12.0"]
 fastapi = ["fastapi>=0.100.0"]
+# PostgreSQL storage (storage_url / ORIGO_STORAGE_URL). psycopg 3: the
+# transaction() context and Connection.broken it relies on exist from 3.1.
+postgres = ["psycopg[binary]>=3.1"]
 # fastmcp is in dev so tests/test_fastmcp_auth.py actually runs in CI —
 # it importorskips, so its absence would silently skip the adapter's tests.
-dev = ["pytest", "pytest-asyncio", "httpx", "pytest-cov", "fastmcp>=2.12.0"]
+dev = ["pytest", "pytest-asyncio", "httpx", "pytest-cov", "fastmcp>=2.12.0", "psycopg[binary]>=3.1"]
 # The code-health collector. Split from `dev` so the analysis lane installs
 # only what it needs, and so a repository adopting the collector does not
 # inherit origo's test dependencies. The collector core is stdlib-only; these

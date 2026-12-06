@@ -24,6 +24,7 @@ from .endpoints import (
 from .middleware import OAuthMiddleware
 from .idjag import ManagedSignIn
 from .oidc import IdentityProvider
+from .postgres_storage import PostgresOAuthStorage
 from .sqlite_storage import SQLiteOAuthStorage
 from .storage import OAuthStorage
 
@@ -75,8 +76,19 @@ def _default_storage_path(base_url: str, mcp_path: str) -> Optional[str]:
     base_dir = _default_storage_dir()
     if base_dir is None:
         return None
-    digest = hashlib.sha256(f"{base_url}|{mcp_path}".encode()).hexdigest()[:16]
-    return os.path.join(base_dir, f"{digest}.db")
+    return os.path.join(base_dir, f"{_deployment_digest(base_url, mcp_path)}.db")
+
+
+def _deployment_digest(base_url: str, mcp_path: str) -> str:
+    return hashlib.sha256(f"{base_url}|{mcp_path}".encode()).hexdigest()[:16]
+
+
+def _default_storage_schema(base_url: str, mcp_path: str) -> str:
+    """The PostgreSQL schema origo keeps its tables in when storage_schema
+    isn't passed: ORIGO_STORAGE_SCHEMA, else one per deployment, named by the
+    same digest as the SQLite file, so two providers sharing a database never
+    share clients or tokens."""
+    return os.environ.get("ORIGO_STORAGE_SCHEMA") or f"origo_{_deployment_digest(base_url, mcp_path)}"
 
 
 class OAuthProvider:
@@ -126,6 +138,19 @@ class OAuthProvider:
                              disable this without a code change). Pass
                              storage_path=None explicitly to force in-memory
                              storage regardless of that default.
+        storage_url:         A postgresql:// URL (a SQLAlchemy driver suffix such as
+                             +asyncpg is accepted and dropped): persist in that
+                             database instead of a SQLite file, so replicas share
+                             state and no volume is needed. Defaults to the
+                             ORIGO_STORAGE_URL environment variable. Needs the
+                             postgres extra. Exclusive with storage_path (an
+                             explicit storage_path also overrides the variable).
+                             A failure to connect raises (no in-memory fallback).
+        storage_schema:      The PostgreSQL schema for origo's tables (created if
+                             missing). Default ORIGO_STORAGE_SCHEMA, else
+                             origo_<digest of base_url and mcp_path>. The
+                             variable is process-wide: with two providers in one
+                             process, pass storage_schema to each instead.
         client_ttl:          Lifetime in seconds for dynamically-registered clients
                              (via DCR /register or CIMD auto-registration). Default
                              None (no expiration). Pre-registered clients passed via
@@ -208,6 +233,8 @@ class OAuthProvider:
         allow_unauthenticated_consent: Optional[bool] = None,
         cimd_allowed_clients: Optional[Iterable[str]] = None,
         managed_sign_in: Optional[ManagedSignIn] = None,
+        storage_url: Optional[str] = None,
+        storage_schema: Optional[str] = None,
     ):
         self.base_url = base_url.rstrip("/")
         self.public_registration = public_registration
@@ -281,7 +308,49 @@ class OAuthProvider:
                 max_dynamic_clients=max_dynamic_clients,
             )
 
-        if resolved_path is None:
+        if storage_url is not None and not is_auto:
+            raise ValueError("OAuthProvider: pass storage_url or storage_path, not both")
+        # The environment variable applies only where the code left storage
+        # to its default: a storage_path the code passes (None included) wins,
+        # and so does the documented in-memory opt-out ORIGO_STORAGE_PATH="",
+        # so a test run that sets it stays off any database in the environment.
+        memory_opt_out = os.environ.get("ORIGO_STORAGE_PATH") == ""
+        resolved_url = storage_url if storage_url is not None else (
+            (os.environ.get("ORIGO_STORAGE_URL") or None) if is_auto and not memory_opt_out else None
+        )
+        if storage_schema is not None and resolved_url is None:
+            # Not an error: code that names its schema and takes the URL from
+            # the environment must still start in a test run without one.
+            warnings.warn(
+                "OAuthProvider: storage_schema is ignored without storage_url / ORIGO_STORAGE_URL",
+                UserWarning,
+                stacklevel=2,
+            )
+
+        if resolved_url is not None:
+            # A database URL is always an explicit request for persistence:
+            # a failure to connect or create the schema raises rather than
+            # degrading to memory, which would silently sign everyone out on
+            # every restart and split state between replicas.
+            self.storage = PostgresOAuthStorage(
+                resolved_url,
+                schema=storage_schema or _default_storage_schema(self.base_url, self.mcp_path),
+                token_ttl=token_ttl,
+                refresh_token_ttl=refresh_token_ttl,
+                client_ttl=client_ttl,
+                max_dynamic_clients=max_dynamic_clients,
+            )
+            if public_registration and client_ttl is None:
+                warnings.warn(
+                    "OAuthProvider: public_registration=True with persistent storage "
+                    "and no client_ttl — dynamically-registered clients now survive "
+                    "restarts, so once max_dynamic_clients is reached registration "
+                    "stays blocked forever (a restart no longer clears it). Set "
+                    "client_ttl so abandoned registrations expire.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+        elif resolved_path is None:
             # Either an explicit storage_path=None (permanent code-level
             # opt-out) or the ORIGO_STORAGE_PATH="" operational opt-out.
             self.storage = _memory_storage()

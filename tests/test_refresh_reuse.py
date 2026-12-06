@@ -16,10 +16,12 @@ from origo.storage import OAuthStorage
 from .conftest import make_pkce_pair
 
 
-@pytest.fixture(params=["memory", "sqlite"])
+@pytest.fixture(params=["memory", "sqlite", "postgres"])
 def storage(request, tmp_path):
     if request.param == "memory":
         return OAuthStorage()
+    if request.param == "postgres":
+        return request.getfixturevalue("pg_storage")()
     return SQLiteOAuthStorage(str(tmp_path / "origo.db"))
 
 

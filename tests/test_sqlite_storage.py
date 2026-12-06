@@ -18,10 +18,12 @@ def db_path(tmp_path):
     return str(tmp_path / "origo.db")
 
 
-@pytest.fixture(params=["memory", "sqlite"])
+@pytest.fixture(params=["memory", "sqlite", "postgres"])
 def storage(request, db_path):
     if request.param == "memory":
         return OAuthStorage(token_ttl=3600)
+    if request.param == "postgres":
+        return request.getfixturevalue("pg_storage")(token_ttl=3600)
     return SQLiteOAuthStorage(db_path, token_ttl=3600)
 
 
