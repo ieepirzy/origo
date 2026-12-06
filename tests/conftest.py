@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import os
 import secrets
 
 import pytest
@@ -21,6 +22,10 @@ def _default_storage_off(monkeypatch):
     that want to exercise real persistence pass storage_path explicitly,
     which always overrides this."""
     monkeypatch.setenv("ORIGO_STORAGE_PATH", "")
+    # A database URL in the developer's or CI's environment would otherwise
+    # win over the line above and point the whole suite at that database.
+    monkeypatch.delenv("ORIGO_STORAGE_URL", raising=False)
+    monkeypatch.delenv("ORIGO_STORAGE_SCHEMA", raising=False)
 
 
 @pytest.fixture(autouse=True)
@@ -102,3 +107,50 @@ async def do_full_flow(client, provider, client_id, client_secret, redirect_uri=
     })
     assert resp.status_code == 200
     return resp.json()["access_token"]
+
+
+# --- PostgreSQL backend ---
+
+# A database the suite may create and drop schemas in. Unset, the PostgreSQL
+# tests skip; CI sets it, and ORIGO_REQUIRE_POSTGRES_TESTS=1 there turns a
+# skip into a failure so a broken service container can't pass silently.
+PG_URL = os.environ.get("ORIGO_TEST_POSTGRES_URL")
+
+
+def _require_postgres():
+    if PG_URL:
+        return
+    if os.environ.get("ORIGO_REQUIRE_POSTGRES_TESTS") == "1":
+        pytest.fail("ORIGO_REQUIRE_POSTGRES_TESTS=1 but ORIGO_TEST_POSTGRES_URL is not set")
+    pytest.skip("ORIGO_TEST_POSTGRES_URL not set")
+
+
+@pytest.fixture
+def pg_storage():
+    """Factory for PostgresOAuthStorage. Every storage it makes in one test
+    shares a fresh schema (as two processes of one deployment would) unless
+    given schema=; every schema it used is dropped afterwards."""
+    _require_postgres()
+    import psycopg
+
+    from origo.postgres_storage import PostgresOAuthStorage
+
+    default_schema = f"origo_test_{secrets.token_hex(6)}"
+    schemas = {default_schema}
+    made = []
+
+    def make(**kwargs):
+        schema = kwargs.pop("schema", default_schema)
+        schemas.add(schema)
+        storage = PostgresOAuthStorage(PG_URL, schema=schema, **kwargs)
+        made.append(storage)
+        return storage
+
+    make.schema = default_schema
+    make.schemas = schemas
+    yield make
+    for storage in made:
+        storage.close()
+    with psycopg.connect(PG_URL, autocommit=True) as conn:
+        for schema in schemas:
+            conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')

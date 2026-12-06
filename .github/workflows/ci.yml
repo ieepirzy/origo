@@ -31,6 +31,26 @@ jobs:
       matrix:
         python-version: ["3.12", "3.13", "3.14"]
 
+    # A real PostgreSQL for the storage_url backend's tests
+    # (tests/test_postgres_storage.py and the parametrized parity tests).
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: origo
+          POSTGRES_PASSWORD: origo
+          POSTGRES_DB: origo
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U origo"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      ORIGO_TEST_POSTGRES_URL: postgresql://origo:origo@localhost:5432/origo
+      # Fail rather than skip if the URL above ever goes missing.
+      ORIGO_REQUIRE_POSTGRES_TESTS: "1"
+
     steps:
       - uses: actions/checkout@v5
 
