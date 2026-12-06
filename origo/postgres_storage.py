@@ -137,6 +137,16 @@ _DDL = (
     "CREATE INDEX IF NOT EXISTS idx_refresh_tokens_family ON {s}.refresh_tokens (family)",
 )
 
+_SCHEMA_DDL_KEY = "{s}"
+
+
+def _ddl_object(stmt: str) -> str:
+    """The name a _DDL statement creates: a table or index name, or
+    _SCHEMA_DDL_KEY for the schema itself."""
+    name = re.search(r"IF NOT EXISTS (\S+)", stmt).group(1)
+    return name.split(".", 1)[1] if name.startswith("{s}.") else name
+
+
 # Housekeeping runs at most this often per process: a DELETE sweep over eight
 # tables on every write would cost a round trip each, which SQLite's local
 # file never charged. Expiry is still exact: every read checks expires_at.
@@ -197,13 +207,22 @@ class PostgresOAuthStorage:
         self._closed = False
         with self._lock:
             with self._tx() as cur:
-                # CREATE SCHEMA IF NOT EXISTS checks CREATE on the database
-                # before it checks existence: skip it when a DBA made the
-                # schema already, so a role with rights on the schema only works.
+                # Run only what is missing. CREATE ... IF NOT EXISTS checks
+                # privileges before existence (CREATE on the database for the
+                # schema, ownership of the table for an index), so a role
+                # with rights on an existing schema only must not run it.
+                cur.execute(
+                    "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+                    "WHERE n.nspname = %s",
+                    (schema,),
+                )
+                existing = {r["relname"] for r in cur.fetchall()}
                 cur.execute("SELECT 1 FROM pg_namespace WHERE nspname = %s", (schema,))
-                ddl = _DDL[1:] if cur.fetchone() else _DDL
-                for stmt in ddl:
-                    cur.execute(stmt.format(s=self._s))
+                if cur.fetchone():
+                    existing.add(_SCHEMA_DDL_KEY)
+                for stmt in _DDL:
+                    if _ddl_object(stmt) not in existing:
+                        cur.execute(stmt.format(s=self._s))
 
     # --- Connection and transactions ---
 
