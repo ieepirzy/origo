@@ -62,9 +62,25 @@ def test_storage_url_and_storage_path_together_refused(tmp_path):
         )
 
 
-def test_storage_schema_without_url_refused():
-    with pytest.raises(ValueError, match="storage_schema"):
-        OAuthProvider(base_url="http://testserver", clients={"c": "s"}, storage_schema="origo_x")
+def test_storage_schema_without_url_warns_and_is_ignored():
+    with pytest.warns(UserWarning, match="storage_schema is ignored"):
+        provider = OAuthProvider(base_url="http://testserver", clients={"c": "s"}, storage_schema="origo_x")
+    assert isinstance(provider.storage, OAuthStorage)
+
+
+def test_url_options_are_kept(pg_storage):
+    _require_postgres()
+    sep = "&" if "?" in PG_URL else "?"
+    storage = pg_storage(schema=pg_storage.schema)  # creates the schema
+    url = f"{PG_URL}{sep}options=-c%20search_path%3Dkept"
+    kept = PostgresOAuthStorage(url, schema=pg_storage.schema)
+    with kept._connection().cursor() as cur:
+        cur.execute("SHOW search_path")
+        assert cur.fetchone()["search_path"] == "kept"
+        cur.execute("SHOW lock_timeout")
+        assert cur.fetchone()["lock_timeout"] == "5s"
+    kept.close()
+    storage.close()
 
 
 def test_empty_storage_path_opt_out_wins_over_env_url(monkeypatch):

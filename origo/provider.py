@@ -319,7 +319,13 @@ class OAuthProvider:
             (os.environ.get("ORIGO_STORAGE_URL") or None) if is_auto and not memory_opt_out else None
         )
         if storage_schema is not None and resolved_url is None:
-            raise ValueError("OAuthProvider: storage_schema applies only with storage_url / ORIGO_STORAGE_URL")
+            # Not an error: code that names its schema and takes the URL from
+            # the environment must still start in a test run without one.
+            warnings.warn(
+                "OAuthProvider: storage_schema is ignored without storage_url / ORIGO_STORAGE_URL",
+                UserWarning,
+                stacklevel=2,
+            )
 
         if resolved_url is not None:
             # A database URL is always an explicit request for persistence:

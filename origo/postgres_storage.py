@@ -52,10 +52,12 @@ from .sqlite_storage import _dump_claims, _hash, _load_claims
 
 try:  # optional dependency: the postgres extra
     import psycopg
+    from psycopg.conninfo import conninfo_to_dict
     from psycopg.rows import dict_row
 except ImportError:  # pragma: no cover - exercised only without the extra
     psycopg = None  # type: ignore[assignment]
     dict_row = None  # type: ignore[assignment]
+    conninfo_to_dict = None  # type: ignore[assignment]
 
 
 _SCHEMA_NAME = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
@@ -198,6 +200,10 @@ class PostgresOAuthStorage:
         self.max_pending_logins = max_pending_logins
         self.schema = schema
         self._dsn = normalize_dsn(url)
+        # Keep any options the URL already carries (a search_path, say):
+        # ours are added after them, not in their place.
+        url_options = conninfo_to_dict(self._dsn).get("options")
+        self._options = f"{url_options} {_SESSION_OPTIONS}" if url_options else _SESSION_OPTIONS
         self._connect_timeout = connect_timeout
         self._s = f'"{schema}"'
         self._seeded: dict[str, dict] = {}
@@ -242,7 +248,7 @@ class PostgresOAuthStorage:
                 row_factory=dict_row,
                 connect_timeout=self._connect_timeout,
                 application_name="origo",
-                options=_SESSION_OPTIONS,
+                options=self._options,
                 # No server-side prepared statements: they break behind a
                 # transaction-pooling proxy (PgBouncer and the like).
                 prepare_threshold=None,
