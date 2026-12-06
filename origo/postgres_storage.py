@@ -59,6 +59,18 @@ except ImportError:  # pragma: no cover - exercised only without the extra
 
 
 _SCHEMA_NAME = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
+# Never origo's: a host's tables (public) or the catalog. CREATE TABLE IF NOT
+# EXISTS would silently adopt a host table of the same name.
+_RESERVED_SCHEMA = re.compile(r"^(public|information_schema|pg_.*)$")
+
+# Session settings on every connection, in milliseconds. A replica that
+# stalls holding the schema lock must not stall every other replica: a lock
+# wait gives up after 5 s (SQLite's busy_timeout), a statement after 15 s,
+# and a transaction left idle (a frozen client) is ended after 30 s. TCP
+# keepalives let the server notice a vanished client in about a minute
+# instead of the kernel's two hours.
+_SESSION_OPTIONS = "-c lock_timeout=5000 -c statement_timeout=15000 -c idle_in_transaction_session_timeout=30000"
+_KEEPALIVES = {"keepalives": 1, "keepalives_idle": 30, "keepalives_interval": 10, "keepalives_count": 3}
 
 # DDL with "{s}" for the (validated, quoted) schema. CREATE ... IF NOT EXISTS
 # only: re-running it is a no-op, and nothing here drops or alters.
@@ -163,10 +175,11 @@ class PostgresOAuthStorage:
     ):
         if psycopg is None:
             raise ImportError('origo: PostgreSQL storage needs psycopg 3: pip install "origo[postgres]"')
-        if not _SCHEMA_NAME.match(schema or ""):
+        if not _SCHEMA_NAME.match(schema or "") or _RESERVED_SCHEMA.match(schema):
             raise ValueError(
                 "origo: storage_schema must be lowercase letters, digits and underscores, "
-                f"starting with a letter or underscore, at most 63 characters; got {schema!r}"
+                "starting with a letter or underscore, at most 63 characters, and not "
+                f"public, information_schema or pg_*; got {schema!r}"
             )
         self.token_ttl = token_ttl
         self.refresh_token_ttl = refresh_token_ttl
@@ -181,14 +194,22 @@ class PostgresOAuthStorage:
         self._lock = threading.RLock()
         self._last_cleanup = 0.0
         self._conn = None
+        self._closed = False
         with self._lock:
             with self._tx() as cur:
-                for stmt in _DDL:
+                # CREATE SCHEMA IF NOT EXISTS checks CREATE on the database
+                # before it checks existence: skip it when a DBA made the
+                # schema already, so a role with rights on the schema only works.
+                cur.execute("SELECT 1 FROM pg_namespace WHERE nspname = %s", (schema,))
+                ddl = _DDL[1:] if cur.fetchone() else _DDL
+                for stmt in ddl:
                     cur.execute(stmt.format(s=self._s))
 
     # --- Connection and transactions ---
 
     def _connection(self):
+        if self._closed:
+            raise RuntimeError("origo: PostgresOAuthStorage is closed")
         conn = self._conn
         if conn is None or conn.closed or conn.broken:
             if conn is not None:
@@ -202,6 +223,11 @@ class PostgresOAuthStorage:
                 row_factory=dict_row,
                 connect_timeout=self._connect_timeout,
                 application_name="origo",
+                options=_SESSION_OPTIONS,
+                # No server-side prepared statements: they break behind a
+                # transaction-pooling proxy (PgBouncer and the like).
+                prepare_threshold=None,
+                **_KEEPALIVES,
             )
         return conn
 
@@ -273,9 +299,17 @@ class PostgresOAuthStorage:
     ) -> None:
         """Dynamically register a new client (public mode, DCR or CIMD).
         The secret is stored as a SHA-256 hash."""
+        if "\x00" in client_id:
+            raise ValueError("client_id must not contain NUL")
         with self._lock:
             self._cleanup_expired()
             with self._tx() as cur:
+                # Expired clients never hold a slot, whatever the sweep's pace.
+                if self.client_ttl is not None:
+                    cur.execute(
+                        f"DELETE FROM {self._s}.clients WHERE registered_at + %s <= %s",
+                        (self.client_ttl, _mem._now()),
+                    )
                 cur.execute(f"SELECT 1 FROM {self._s}.clients WHERE client_id = %s", (client_id,))
                 if cur.fetchone() is None:
                     cur.execute(f"SELECT COUNT(*) AS n FROM {self._s}.clients")
@@ -300,6 +334,10 @@ class PostgresOAuthStorage:
                 )
 
     def _get_dynamic_client(self, client_id: str) -> Optional[dict]:
+        # PostgreSQL text can't hold NUL (SQLite's can): such an id can't
+        # name a stored client, and must not reach the driver as an error.
+        if not isinstance(client_id, str) or "\x00" in client_id:
+            return None
         with self._lock:
             row = self._one("SELECT * FROM {s}.clients WHERE client_id = %s", (client_id,))
             if row is None:
@@ -370,7 +408,6 @@ class PostgresOAuthStorage:
         with self._lock:
             if now - self._last_cleanup < _CLEANUP_INTERVAL:
                 return
-            self._last_cleanup = now
             with self._connection().cursor() as cur:
                 for table, column in (
                     ("codes", "expires_at"),
@@ -386,6 +423,8 @@ class PostgresOAuthStorage:
                     cur.execute(
                         f"DELETE FROM {self._s}.clients WHERE registered_at + %s <= %s", (self.client_ttl, now)
                     )
+            # Only after a sweep that ran: a failed one is retried next call.
+            self._last_cleanup = now
 
     # --- Auth codes ---
 
@@ -681,6 +720,9 @@ class PostgresOAuthStorage:
         return json.loads(row["data"])
 
     def close(self) -> None:
+        """Close the connection. Like SQLiteOAuthStorage, a closed storage
+        is not used again: later calls raise instead of reconnecting."""
         with self._lock:
+            self._closed = True
             if self._conn is not None:
                 self._conn.close()

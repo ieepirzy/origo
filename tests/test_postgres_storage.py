@@ -5,6 +5,7 @@ reconnecting, and the provider's selection rules. Tests that need a database
 skip without ORIGO_TEST_POSTGRES_URL (see conftest.pg_storage)."""
 
 import threading
+from unittest.mock import patch
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -41,7 +42,10 @@ def test_non_postgres_url_refused(url):
         normalize_dsn(url)
 
 
-@pytest.mark.parametrize("schema", ["", "Origo", "origo-x", "1origo", 'x"; DROP SCHEMA public; --', "a" * 64])
+@pytest.mark.parametrize(
+    "schema",
+    ["", "Origo", "origo-x", "1origo", 'x"; DROP SCHEMA public; --', "a" * 64, "public", "information_schema", "pg_temp"],
+)
 def test_invalid_schema_name_refused_before_connecting(schema):
     # Port 9 on localhost: nothing listens; the name check must fire first.
     with pytest.raises(ValueError, match="storage_schema"):
@@ -58,6 +62,19 @@ def test_storage_url_and_storage_path_together_refused(tmp_path):
         )
 
 
+def test_storage_schema_without_url_refused():
+    with pytest.raises(ValueError, match="storage_schema"):
+        OAuthProvider(base_url="http://testserver", clients={"c": "s"}, storage_schema="origo_x")
+
+
+def test_empty_storage_path_opt_out_wins_over_env_url(monkeypatch):
+    # conftest sets ORIGO_STORAGE_PATH="": a database URL in the environment
+    # must not pull a test run onto it. Unreachable, so using it would raise.
+    monkeypatch.setenv("ORIGO_STORAGE_URL", "postgresql://u@127.0.0.1:9/db")
+    provider = OAuthProvider(base_url="http://testserver", clients={"c": "s"})
+    assert isinstance(provider.storage, OAuthStorage)
+
+
 def test_explicit_storage_path_wins_over_env_url(monkeypatch):
     # The URL is unreachable: if it were used, construction would raise.
     monkeypatch.setenv("ORIGO_STORAGE_URL", "postgresql://u@127.0.0.1:9/db")
@@ -66,10 +83,12 @@ def test_explicit_storage_path_wins_over_env_url(monkeypatch):
 
 
 def test_unreachable_url_raises_instead_of_falling_back(monkeypatch):
+    import psycopg
+
+    monkeypatch.delenv("ORIGO_STORAGE_PATH")
     monkeypatch.setenv("ORIGO_STORAGE_URL", "postgresql://u@127.0.0.1:9/db")
-    with pytest.raises(Exception) as exc_info:
+    with pytest.raises(psycopg.OperationalError):
         OAuthProvider(base_url="http://testserver", clients={"c": "s"})
-    assert not isinstance(exc_info.value, AssertionError)
 
 
 # --- Against a database ---
@@ -193,6 +212,9 @@ def test_code_redeemed_once_across_processes(pg_storage):
 
 
 def test_refresh_token_exchanged_once_across_processes(pg_storage):
+    """One exchange wins; every other one is a replay of a consumed token
+    and revokes the family. That needs the consumed marker committed before
+    a loser looks for it: the schema lock, not DELETE ... RETURNING alone."""
     procs = [pg_storage() for _ in range(8)]
     refresh = procs[0].store_refresh_token("c")
     results = []
@@ -207,7 +229,97 @@ def test_refresh_token_exchanged_once_across_processes(pg_storage):
         t.start()
     for t in threads:
         t.join()
-    assert sum(r is not None for r in results) == 1
+    winners = [r for r in results if r is not None]
+    assert len(winners) == 1
+    with pytest.raises(FamilyRevokedError):
+        procs[0].store_refresh_token("c", family=winners[0]["family"])
+
+
+def test_client_cap_holds_across_processes(pg_storage):
+    procs = [pg_storage(max_dynamic_clients=3) for _ in range(8)]
+    barrier = threading.Barrier(len(procs))
+    outcomes = []
+
+    def register(i, storage):
+        barrier.wait()
+        try:
+            storage.register_client(f"c{i}", "s")
+            outcomes.append(True)
+        except ValueError:
+            outcomes.append(False)
+
+    threads = [threading.Thread(target=register, args=(i, p)) for i, p in enumerate(procs)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert outcomes.count(True) == 3
+
+
+def test_claim_once_concurrently(pg_storage):
+    procs = [pg_storage() for _ in range(8)]
+    barrier = threading.Barrier(len(procs))
+    results = []
+
+    def claim(storage):
+        barrier.wait()
+        results.append(storage.claim_once("jti:race", ttl=60))
+
+    threads = [threading.Thread(target=claim, args=(p,)) for p in procs]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert results.count(True) == 1
+
+
+def test_client_ttl_expiry_and_cap(pg_storage):
+    storage = pg_storage(client_ttl=1, max_dynamic_clients=1)
+    storage.register_client("old", "s")
+    with patch("origo.storage._now", return_value=9999999999.0):
+        assert storage.client_exists("old") is False
+        # The expired client holds no slot, even before any sweep has run.
+        storage.register_client("new", "s")
+        assert storage.client_exists("new")
+
+
+def test_nul_in_client_id_is_unknown_not_an_error(pg_storage):
+    storage = pg_storage()
+    assert storage.client_exists("a\x00b") is False
+    assert storage.verify_client_secret("a\x00b", "s") is False
+    with pytest.raises(ValueError):
+        storage.register_client("a\x00b", "s")
+
+
+def test_closed_storage_is_not_reopened(pg_storage):
+    storage = pg_storage()
+    storage.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        storage.verify_token("x")
+
+
+def test_existing_schema_needs_no_database_create(pg_storage):
+    """A role with rights on an existing schema only (no CREATE on the
+    database) can start: origo skips CREATE SCHEMA when it exists."""
+    import psycopg
+
+    pg_storage().close()  # the schema now exists
+    role = f"origo_lp_{pg_storage.schema[-12:]}"
+    s = pg_storage.schema
+    with psycopg.connect(PG_URL, autocommit=True) as admin:
+        admin.execute(f"CREATE ROLE {role} LOGIN PASSWORD 'pw'")
+        try:
+            admin.execute(f'GRANT USAGE, CREATE ON SCHEMA "{s}" TO {role}')
+            admin.execute(f'GRANT ALL ON ALL TABLES IN SCHEMA "{s}" TO {role}')
+            info = admin.info
+            url = f"postgresql://{role}:pw@{info.host}:{info.port}/{info.dbname}"
+            limited = PostgresOAuthStorage(url, schema=s)
+            assert limited.verify_token(limited.store_token("c"))["client_id"] == "c"
+            limited.close()
+        finally:
+            admin.execute(f'REVOKE ALL ON ALL TABLES IN SCHEMA "{s}" FROM {role}')
+            admin.execute(f'REVOKE ALL ON SCHEMA "{s}" FROM {role}')
+            admin.execute(f"DROP ROLE {role}")
 
 
 def test_cross_process_race_cannot_outlive_revocation(pg_storage):
@@ -265,6 +377,7 @@ def _provider(**kwargs):
 
 async def test_provider_uses_env_url_and_survives_restart(pg_storage, monkeypatch):
     _require_postgres()
+    monkeypatch.delenv("ORIGO_STORAGE_PATH")
     monkeypatch.setenv("ORIGO_STORAGE_URL", PG_URL.replace("postgresql://", "postgresql+asyncpg://", 1))
     monkeypatch.setenv("ORIGO_STORAGE_SCHEMA", pg_storage.schema)
     provider = _provider()

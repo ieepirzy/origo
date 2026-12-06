@@ -148,7 +148,9 @@ class OAuthProvider:
                              A failure to connect raises (no in-memory fallback).
         storage_schema:      The PostgreSQL schema for origo's tables (created if
                              missing). Default ORIGO_STORAGE_SCHEMA, else
-                             origo_<digest of base_url and mcp_path>.
+                             origo_<digest of base_url and mcp_path>. The
+                             variable is process-wide: with two providers in one
+                             process, pass storage_schema to each instead.
         client_ttl:          Lifetime in seconds for dynamically-registered clients
                              (via DCR /register or CIMD auto-registration). Default
                              None (no expiration). Pre-registered clients passed via
@@ -309,10 +311,15 @@ class OAuthProvider:
         if storage_url is not None and not is_auto:
             raise ValueError("OAuthProvider: pass storage_url or storage_path, not both")
         # The environment variable applies only where the code left storage
-        # to its default: a storage_path the code passes (None included) wins.
+        # to its default: a storage_path the code passes (None included) wins,
+        # and so does the documented in-memory opt-out ORIGO_STORAGE_PATH="",
+        # so a test run that sets it stays off any database in the environment.
+        memory_opt_out = os.environ.get("ORIGO_STORAGE_PATH") == ""
         resolved_url = storage_url if storage_url is not None else (
-            (os.environ.get("ORIGO_STORAGE_URL") or None) if is_auto else None
+            (os.environ.get("ORIGO_STORAGE_URL") or None) if is_auto and not memory_opt_out else None
         )
+        if storage_schema is not None and resolved_url is None:
+            raise ValueError("OAuthProvider: storage_schema applies only with storage_url / ORIGO_STORAGE_URL")
 
         if resolved_url is not None:
             # A database URL is always an explicit request for persistence:
