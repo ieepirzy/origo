@@ -10,6 +10,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from origo import OAuthProvider
+from origo.oidc import IdentityError
 
 from .test_idjag import CLAUDE, FakeIssuer, FakeKeycloak
 from .test_idjag import make_provider as make_managed_provider
@@ -57,18 +58,84 @@ def open_client(provider):
     return AsyncClient(transport=ASGITransport(app=provider.asgi_app()), base_url=BASE)
 
 
-async def authorize(client, client_id=CHATGPT, redirect_uri=CHATGPT_REDIRECT, scope="openid email"):
+async def authorize(client, client_id=CHATGPT, redirect_uri=CHATGPT_REDIRECT, scope="openid email", **extra):
     verifier, challenge = make_pkce_pair()
     resp = await client.get("/authorize", params={
         "response_type": "code", "client_id": client_id, "redirect_uri": redirect_uri,
         "code_challenge": challenge, "code_challenge_method": "S256", "state": "s",
-        "resource": f"{BASE}/mcp", "scope": scope,
+        "resource": f"{BASE}/mcp", "scope": scope, **extra,
     })
     return resp, verifier
 
 
 def query(resp) -> dict:
     return {k: v for k, v in parse_qs(urlparse(resp.headers["location"]).query).items()}
+
+
+def id_token_claims(body) -> dict:
+    return json.loads(base64.urlsafe_b64decode(body["id_token"].split(".")[1] + "=="))
+
+
+async def redeem(client, fake, **extra) -> dict:
+    """A whole sign-in as ChatGPT; the /token answer."""
+    resp, verifier = await authorize(client, **extra)
+    cb = await client.get("/authorize/callback", params=fake.sign_in(resp.headers["location"]))
+    token = await client.post("/token", data={
+        "grant_type": "authorization_code", "client_id": CHATGPT, "code": query(cb)["code"][0],
+        "code_verifier": verifier, "redirect_uri": CHATGPT_REDIRECT, "resource": f"{BASE}/mcp",
+    })
+    assert token.status_code == 200, token.text
+    return token.json()
+
+
+async def test_the_id_token_returns_the_clients_nonce(documents):
+    fake = FakeIdP()
+    provider = provider_for(fake)
+    async with open_client(provider) as client:
+        body = await redeem(client, fake, nonce="client-nonce")
+        assert id_token_claims(body)["nonce"] == "client-nonce"
+        # It belongs to that one id_token, not to the grant.
+        assert "client-nonce" not in json.dumps(provider.storage.verify_token(body["access_token"]))
+        refreshed = await client.post("/token", data={
+            "grant_type": "refresh_token", "client_id": CHATGPT, "refresh_token": body["refresh_token"],
+        })
+        assert "nonce" not in id_token_claims(refreshed.json())
+        assert "nonce" not in id_token_claims(await redeem(client, fake))
+
+
+async def test_an_unreachable_idp_names_the_issuer(documents):
+    def down(url, *args, **kwargs):
+        raise IdentityError(f"{url} unreachable", error="temporarily_unavailable")
+
+    idp = make_idp(FakeIdP())
+    idp.fetch_json = down
+    async with open_client(provider_for(FakeIdP(), identity_provider=idp)) as client:
+        resp, _ = await authorize(client)
+    assert query(resp)["error"] == ["temporarily_unavailable"]
+    assert query(resp)["iss"] == [BASE]
+
+
+async def test_email_is_advertised_only_when_the_idp_is_asked_for_it():
+    provider = provider_for(FakeIdP(), identity_provider=make_idp(FakeIdP(), scopes=["openid", "profile"]))
+    async with open_client(provider) as client:
+        doc = (await client.get("/.well-known/openid-configuration")).json()
+    assert doc["scopes_supported"] == ["openid"]
+
+
+@pytest.mark.parametrize("granted, expected", [
+    ("openid email", "openid email"), ("openid", "openid"), ("mcp", None), ("", None),
+])
+async def test_managed_sign_in_survives_the_default_scopes(documents, granted, expected):
+    issuer = FakeIssuer()
+    provider = make_managed_provider(
+        issuer, FakeKeycloak(), cimd_allowed_clients=[CLAUDE, CHATGPT], scopes_supported=None)
+    async with open_client(provider) as client:
+        resp = await client.post("/token", data={
+            "grant_type": JWT_BEARER, "client_id": CHATGPT, "scope": "openid email",
+            "assertion": issuer.assertion(client_id=CHATGPT, scope=granted),
+        })
+    assert resp.status_code == 200, resp.text
+    assert resp.json().get("scope") == expected
 
 
 async def test_chatgpt_signs_in_and_refreshes_as_a_public_client(documents):

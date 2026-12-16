@@ -34,8 +34,9 @@ logger = logging.getLogger("origo")
 _SUPPORTED_AUTH_METHODS = {"none", "client_secret_post", "client_secret_basic"}
 _SUPPORTED_CIMD_AUTH_METHODS = {"none"}
 # Advertised when an IdentityProvider signs people in and the operator listed
-# no scopes of their own: what origo can answer for a signed-in person. Only
-# advertised, never enforced, so clients that send other scopes keep working.
+# no scopes of their own: what origo can answer for a signed-in person (email
+# only when origo asks the IdP for it). Only advertised, never enforced, so
+# clients that send other scopes keep working.
 _DEFAULT_OIDC_SCOPES = ["openid", "email"]
 
 async def _read_body_limited(request: Request, max_bytes: int) -> None:
@@ -345,7 +346,9 @@ def _base64url_json(data: dict) -> str:
     return base64.urlsafe_b64encode(encoded).rstrip(b"=").decode()
 
 
-def _signed_id_token(issuer: str, client_id: str, user_claims: UserClaims, ttl: int, private_key: RSAPrivateKey) -> str:
+def _signed_id_token(
+    issuer: str, client_id: str, user_claims: UserClaims, ttl: int, private_key: RSAPrivateKey, nonce: str | None = None
+) -> str:
     now = int(time.time())
     claims = {
         "iss": issuer,
@@ -354,6 +357,8 @@ def _signed_id_token(issuer: str, client_id: str, user_claims: UserClaims, ttl: 
         "iat": now,
         "exp": now + ttl,
     }
+    if nonce:
+        claims["nonce"] = nonce
     _add_scoped_claims(claims, user_claims)
 
     header = {"alg": "RS256", "typ": "JWT", "kid": _signing_key_id(private_key)}
@@ -370,7 +375,10 @@ def _signed_id_token(issuer: str, client_id: str, user_claims: UserClaims, ttl: 
 def _advertised_scopes(app_state) -> list[str]:
     if app_state.scopes_supported:
         return app_state.scopes_supported
-    return list(_DEFAULT_OIDC_SCOPES) if app_state.identity_provider is not None else []
+    identity_provider = app_state.identity_provider
+    if identity_provider is None:
+        return []
+    return [s for s in _DEFAULT_OIDC_SCOPES if s in identity_provider.scopes]
 
 
 async def oauth_metadata(request: Request) -> JSONResponse:
@@ -884,6 +892,8 @@ def _cimd_client_allowed(client_id: str, allowed: frozenset[str]) -> bool:
 # victim's connector (login CSRF). One value per browser, reused across
 # concurrent sign-ins so two tabs don't invalidate each other.
 _LOGIN_COOKIE = "__Host-origo_login"
+# Key under which a code's claims carry the client's nonce to /token.
+_CLIENT_NONCE = "origo_client_nonce"
 _NO_STORE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
 
 
@@ -928,6 +938,9 @@ async def _begin_upstream_login(request: Request, identity_provider: IdentityPro
         "state": params.get("state", ""),
         "resource": params.get("resource"),
         "scope": params.get("scope", ""),
+        # The client's own nonce, for the id_token origo gives it (OIDC Core
+        # 3.1.3.6); "nonce" below is origo's towards the IdP.
+        "client_nonce": params.get("nonce"),
         # This sign-in's secrets towards the IdP.
         "nonce": nonce,
         "code_verifier": code_verifier,
@@ -1022,7 +1035,9 @@ async def authorize_callback(request: Request) -> Response:
         pending["code_challenge_method"],
         resource=pending["resource"],
         scope=pending["scope"],
-        claims=claims,
+        # Travels with the code only: token() takes it out before the claims
+        # become the grant's.
+        claims={**claims, _CLIENT_NONCE: pending["client_nonce"]} if pending.get("client_nonce") else claims,
     )
     if identity_provider.recheck_on_refresh:
         # Waits with the code (single use, 60 s) until /token gives the grant
@@ -1120,6 +1135,7 @@ async def token(request: Request) -> JSONResponse:
     else:
         return JSONResponse({"error": "unsupported_grant_type"}, status_code=400)
 
+    client_nonce: str | None = None
     client_auth_method = storage.get_client_auth_method(client_id)
     if client_auth_method is None:
         return JSONResponse({"error": "invalid_client"}, status_code=401)
@@ -1158,6 +1174,9 @@ async def token(request: Request) -> JSONResponse:
 
         scope = code_entry.get("scope", "")
         claims = code_entry.get("claims")
+        if claims is not None and _CLIENT_NONCE in claims:
+            claims = dict(claims)
+            client_nonce = claims.pop(_CLIENT_NONCE)
         # New grant: start a fresh token family. Every token rotated from this
         # grant shares the id, so refresh-token reuse can revoke them together.
         token_family = secrets.token_urlsafe(16)
@@ -1214,7 +1233,7 @@ async def token(request: Request) -> JSONResponse:
         # where every token does; the client signs in again.
         return JSONResponse({"error": "invalid_grant", "error_description": "Sign-in required."}, status_code=401)
 
-    return _issue_tokens(request, storage, client_id, resource, scope, token_family, claims)
+    return _issue_tokens(request, storage, client_id, resource, scope, token_family, claims, client_nonce)
 
 
 def _no_store(body: dict, status_code: int = 200) -> JSONResponse:
@@ -1300,7 +1319,13 @@ async def _token_jwt_bearer(request: Request, storage: OAuthStorage, params: dic
             s for s in (claim_scope or "").split() if not supported or s in supported
         )
     elif claim_scope is not None and not set(scope.split()) <= set(claim_scope.split()):
-        return _no_store({"error": "invalid_scope"}, 400)
+        if state.scopes_supported:
+            return _no_store({"error": "invalid_scope"}, 400)
+        # The client asked for the default OIDC scopes origo advertises, and
+        # its issuer granted fewer. Nothing here is gated on them, so grant
+        # what the assertion covers (the response names it) and sign in.
+        granted = set(claim_scope.split())
+        scope = " ".join(s for s in scope.split() if s in granted)
     if not _validate_scope(scope, state.scopes_supported):
         return _no_store({"error": "invalid_scope"}, 400)
 
@@ -1424,6 +1449,7 @@ def _issue_tokens(
     scope: str,
     token_family: str,
     claims,
+    client_nonce: str | None = None,
 ) -> JSONResponse:
     try:
         access_token = storage.store_token(client_id, resource=resource, scope=scope, family=token_family, claims=claims)
@@ -1450,6 +1476,7 @@ def _issue_tokens(
             user_claims,
             storage.token_ttl,
             request.app.state.private_key,
+            client_nonce,
         )
 
     return JSONResponse(

@@ -531,7 +531,7 @@ If you run multiple workers/processes against the same file, SQLite's WAL mode p
 - `WWW-Authenticate` challenges include `resource_metadata` so ChatGPT can discover OAuth metadata when an unauthenticated tool call reaches the server.
 - Optional lightweight OIDC support exposes `/.well-known/openid-configuration`, returns an RS256-signed `id_token` for `openid` requests (the key is generated at each start, and its `kid` is the key's thumbprint), and serves `/userinfo` with `sub` plus `email` when `user_email` is configured and the token has the `email` scope.
 
-To admit ChatGPT with an `identity_provider`, add `https://chatgpt.com/oauth/client.json` to `cimd_allowed_clients`. List that exact URL, not the host `chatgpt.com`: the host pattern admits every connector anyone creates in ChatGPT. For a pre-registered client instead, register the redirect URI shown in ChatGPT. Either way, use your public MCP endpoint as the `resource` value, typically `https://your-domain.example/mcp`.
+To admit ChatGPT with an `identity_provider`, add `https://chatgpt.com/oauth/client.json` to `cimd_allowed_clients`. List that exact URL, not the host `chatgpt.com`: the host pattern admits every connector anyone creates in ChatGPT. With `managed_sign_in` on, every client on the list may also present that issuer's assertions, if the issuer mints one naming it. For a pre-registered client instead, register the redirect URI shown in ChatGPT. Either way, use your public MCP endpoint as the `resource` value, typically `https://your-domain.example/mcp`.
 
 ### CIMD and SSRF hardening
 
