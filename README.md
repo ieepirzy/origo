@@ -496,7 +496,7 @@ If you run multiple workers/processes against the same file, SQLite's WAL mode p
 | `client_ttl` | `int` | `None` | Lifetime in seconds for dynamically-registered clients (DCR `/register` or CIMD). `None` means no expiration. Pre-registered `clients=` are always permanent |
 | `max_dynamic_clients` | `int` | `1000` | Max number of dynamically-registered clients (DCR/CIMD) kept at once; registrations past the cap are rejected (HTTP 429) until existing ones expire via `client_ttl`. Pre-registered `clients=` don't count against this cap |
 | `mcp_path` | `str` | `"/mcp"` | Path where MCP endpoint is mounted |
-| `scopes_supported` | `list[str]` | `[]` | OAuth/OIDC scopes advertised in metadata |
+| `scopes_supported` | `list[str]` | `[]` | OAuth/OIDC scopes advertised in metadata; a request for any other is refused. When empty and an `identity_provider` is set, `openid` and `email` are advertised and nothing is refused |
 | `resource_documentation` | `str` | `None` | Optional URL added to protected resource metadata |
 | `user_email` | `str` | `None` | Optional static email claim returned by lightweight OIDC `/userinfo` |
 | `allow_private_cimd` | `bool` | `False` | Allow CIMD `client_id` documents to be fetched from private/loopback/link-local hosts (see [CIMD and SSRF hardening](#cimd-and-ssrf-hardening)) |
@@ -524,13 +524,14 @@ If you run multiple workers/processes against the same file, SQLite's WAL mode p
 - Protected resource metadata advertises the canonical MCP resource and optional scopes/documentation.
 - OAuth discovery advertises PKCE (`S256`), Client ID Metadata Document (CIMD) support, Dynamic Client Registration (DCR), OpenID Connect discovery, and token endpoint authentication methods including public PKCE clients (`none`).
 - Dynamic client registration accepts `token_endpoint_auth_method=none` for clients that should exchange authorization codes without a client secret.
-- CIMD clients can use an HTTPS metadata document URL as `client_id`; `origo` fetches it, validates redirect URIs, and treats it as a public PKCE client when the document requests `token_endpoint_auth_method=none`.
+- CIMD clients can use an HTTPS metadata document URL as `client_id`; `origo` fetches it, validates redirect URIs, and treats it as a public PKCE client when the document offers the auth method `none`: in `token_endpoint_auth_methods_supported` when it has that list (ChatGPT's does), otherwise in `token_endpoint_auth_method`. `private_key_jwt` is not supported.
+- Every authorization response, code or error, carries `iss` (RFC 9207), and discovery says so with `authorization_response_iss_parameter_supported`. ChatGPT then uses one stable client, `https://chatgpt.com/oauth/client.json`, instead of one per connector.
 - The optional OAuth `resource` parameter is preserved from `/authorize` to `/token` and stored with the issued access token metadata, so applications can verify which MCP resource the token was minted for.
 - `/token` issues a `refresh_token` alongside every access token. Long-lived MCP clients can exchange it (`grant_type=refresh_token`) for a new access token without a full interactive re-authorization once `token_ttl` expires. Refresh tokens are single-use — each `/token` call rotates in a new one — and are scoped to the same `client_id`/`resource` as the token they replaced. Replaying an already-used refresh token is treated as theft (per the OAuth 2.1 rotation guidance): the entire token family descended from that grant — live refresh tokens and access tokens both — is revoked on the spot, so a stolen-and-rotated chain dies the moment the legitimate holder's token resurfaces. (Corollary: a client that retries a `/token` refresh call after losing the response will trigger this and must re-authorize interactively.)
 - `WWW-Authenticate` challenges include `resource_metadata` so ChatGPT can discover OAuth metadata when an unauthenticated tool call reaches the server.
-- Optional lightweight OIDC support exposes `/.well-known/openid-configuration`, returns an unsigned `id_token` for `openid` requests, and serves `/userinfo` with `sub` plus `email` when `user_email` is configured and the token has the `email` scope.
+- Optional lightweight OIDC support exposes `/.well-known/openid-configuration`, returns an RS256-signed `id_token` for `openid` requests (the key is generated at each start, and its `kid` is the key's thumbprint), and serves `/userinfo` with `sub` plus `email` when `user_email` is configured and the token has the `email` scope.
 
-For ChatGPT connectors, register the redirect URI shown in ChatGPT (for example, `https://chatgpt.com/connector/oauth/{callback_id}`) and use your public MCP endpoint as the `resource` value, typically `https://your-domain.example/mcp`.
+To admit ChatGPT with an `identity_provider`, add `https://chatgpt.com/oauth/client.json` to `cimd_allowed_clients`. List that exact URL, not the host `chatgpt.com`: the host pattern admits every connector anyone creates in ChatGPT. For a pre-registered client instead, register the redirect URI shown in ChatGPT. Either way, use your public MCP endpoint as the `resource` value, typically `https://your-domain.example/mcp`.
 
 ### CIMD and SSRF hardening
 

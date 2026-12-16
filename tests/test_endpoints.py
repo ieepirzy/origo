@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import json
 import secrets
 import warnings
 
@@ -1519,7 +1520,8 @@ async def test_openid_userinfo_and_id_token():
         assert "keys" in jwks_data
         assert len(jwks_data["keys"]) == 1
         assert jwks_data["keys"][0]["kty"] == "RSA"
-        assert jwks_data["keys"][0]["kid"] == "origo-1"
+        header = json.loads(base64.urlsafe_b64decode(parts[0] + "=="))
+        assert jwks_data["keys"][0]["kid"] == header["kid"]
 
         userinfo = await c.get("/userinfo", headers={"Authorization": f"Bearer {token_data['access_token']}"})
     assert userinfo.status_code == 200

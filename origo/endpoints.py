@@ -33,6 +33,10 @@ logger = logging.getLogger("origo")
 
 _SUPPORTED_AUTH_METHODS = {"none", "client_secret_post", "client_secret_basic"}
 _SUPPORTED_CIMD_AUTH_METHODS = {"none"}
+# Advertised when an IdentityProvider signs people in and the operator listed
+# no scopes of their own: what origo can answer for a signed-in person. Only
+# advertised, never enforced, so clients that send other scopes keep working.
+_DEFAULT_OIDC_SCOPES = ["openid", "email"]
 
 async def _read_body_limited(request: Request, max_bytes: int) -> None:
     """Read request body into request._body to cache it for framework parsers, enforcing a max size limit."""
@@ -352,7 +356,7 @@ def _signed_id_token(issuer: str, client_id: str, user_claims: UserClaims, ttl: 
     }
     _add_scoped_claims(claims, user_claims)
 
-    header = {"alg": "RS256", "typ": "JWT", "kid": "origo-1"}
+    header = {"alg": "RS256", "typ": "JWT", "kid": _signing_key_id(private_key)}
     msg = f"{_base64url_json(header)}.{_base64url_json(claims)}"
 
     sig = private_key.sign(msg.encode(), padding.PKCS1v15(), hashes.SHA256())
@@ -363,10 +367,16 @@ def _signed_id_token(issuer: str, client_id: str, user_claims: UserClaims, ttl: 
 
 # --- Discovery ---
 
+def _advertised_scopes(app_state) -> list[str]:
+    if app_state.scopes_supported:
+        return app_state.scopes_supported
+    return list(_DEFAULT_OIDC_SCOPES) if app_state.identity_provider is not None else []
+
+
 async def oauth_metadata(request: Request) -> JSONResponse:
     base_url: str = request.app.state.base_url
     public_registration: bool = request.app.state.public_registration
-    scopes_supported: list[str] = request.app.state.scopes_supported
+    scopes_supported = _advertised_scopes(request.app.state)
     data = {
         "issuer": base_url,
         "authorization_endpoint": f"{base_url}/authorize",
@@ -378,6 +388,8 @@ async def oauth_metadata(request: Request) -> JSONResponse:
         "subject_types_supported": ["public"],
         "id_token_signing_alg_values_supported": ["RS256"],
         "code_challenge_methods_supported": ["S256"],
+        # RFC 9207: _redirect_to_client puts iss on every authorization response.
+        "authorization_response_iss_parameter_supported": True,
         "client_id_metadata_document_supported": True,
         "token_endpoint_auth_methods_supported": ["none", "client_secret_post", "client_secret_basic"],
     }
@@ -394,6 +406,19 @@ def _int_to_base64url(val: int) -> str:
     return base64.urlsafe_b64encode(b).rstrip(b"=").decode('ascii')
 
 
+def _signing_key_id(private_key: RSAPrivateKey) -> str:
+    """The key's RFC 7638 thumbprint. The key is new in every process, so its
+    id must be too: under a fixed kid, a client that cached the JWKS before a
+    restart would check new ID tokens against the old key and refuse them."""
+    pub = private_key.public_key().public_numbers()
+    # Exactly the required members, in lexicographic order, no whitespace.
+    canonical = json.dumps(
+        {"e": _int_to_base64url(pub.e), "kty": "RSA", "n": _int_to_base64url(pub.n)},
+        separators=(",", ":"), sort_keys=True,
+    )
+    return base64.urlsafe_b64encode(hashlib.sha256(canonical.encode()).digest()).rstrip(b"=").decode()
+
+
 async def jwks(request: Request) -> JSONResponse:
     private_key: RSAPrivateKey = request.app.state.private_key
     pub = private_key.public_key().public_numbers()
@@ -402,7 +427,7 @@ async def jwks(request: Request) -> JSONResponse:
         "keys": [
             {
                 "kty": "RSA",
-                "kid": "origo-1",
+                "kid": _signing_key_id(private_key),
                 "use": "sig",
                 "n": _int_to_base64url(pub.n),
                 "e": _int_to_base64url(pub.e)
@@ -414,7 +439,7 @@ async def jwks(request: Request) -> JSONResponse:
 async def protected_resource_metadata(request: Request) -> JSONResponse:
     base_url: str = request.app.state.base_url
     mcp_path: str = request.app.state.mcp_path
-    scopes_supported: list[str] = request.app.state.scopes_supported
+    scopes_supported = _advertised_scopes(request.app.state)
     resource_documentation: str | None = request.app.state.resource_documentation
     data = {
         "resource": f"{base_url}{mcp_path}",
@@ -608,6 +633,19 @@ def _consent_page(params: dict, csrf_token: str) -> HTMLResponse:
     return response
 
 
+def _cimd_auth_methods(metadata: dict) -> set[str]:
+    """The token endpoint auth methods a CIMD client can use. The plural field
+    (MCP SEP-3149; ChatGPT's document) lists them all and wins; the singular
+    one is then only a preference. Without it, the singular field is binding."""
+    if "token_endpoint_auth_methods_supported" in metadata:
+        methods = metadata["token_endpoint_auth_methods_supported"]
+        if not isinstance(methods, list):
+            return set()
+        return {m for m in methods if isinstance(m, str)}
+    method = metadata.get("token_endpoint_auth_method", "none")
+    return {method} if isinstance(method, str) else set()
+
+
 async def _register_cimd_client(app_state, storage: OAuthStorage, client_id: str) -> JSONResponse | None:
     """Fetch and register a CIMD client_id URL's metadata document. Returns
     the refusal to send, or None once the client is registered. Callers check
@@ -618,16 +656,17 @@ async def _register_cimd_client(app_state, storage: OAuthStorage, client_id: str
         return JSONResponse({"error": "unauthorized_client", "error_description": "Invalid client metadata document."}, status_code=401)
 
     redirect_uris = metadata.get("redirect_uris", [])
-    auth_method = metadata.get("token_endpoint_auth_method", "none")
-    if not isinstance(redirect_uris, list) or not redirect_uris or not all(isinstance(u, str) for u in redirect_uris) or auth_method not in _SUPPORTED_CIMD_AUTH_METHODS:
+    if not isinstance(redirect_uris, list) or not redirect_uris or not all(isinstance(u, str) for u in redirect_uris):
         return JSONResponse({"error": "unauthorized_client", "error_description": "CIMD metadata must declare a non-empty redirect_uris list."}, status_code=401)
+    if not _cimd_auth_methods(metadata) & _SUPPORTED_CIMD_AUTH_METHODS:
+        return JSONResponse({"error": "unauthorized_client", "error_description": "CIMD metadata must offer token endpoint auth method 'none' (public client with PKCE)."}, status_code=401)
     if not all(_is_valid_redirect_uri(u, custom_redirect_uri_schemes) for u in redirect_uris):
         return JSONResponse(
             {"error": "unauthorized_client", "error_description": "CIMD redirect_uris " + _redirect_uri_error_description(custom_redirect_uri_schemes)},
             status_code=401,
         )
     try:
-        storage.register_client(client_id, None, redirect_uris, auth_method, metadata)
+        storage.register_client(client_id, None, redirect_uris, "none", metadata)
     except ValueError as e:
         return JSONResponse({"error": "server_error", "error_description": str(e)}, status_code=429)
     return None
@@ -793,18 +832,10 @@ async def authorize(request: Request) -> Response:
 
         approved = params.get("approved", "true")
         if approved != "true":
-            try:
-                redirect_url = _build_redirect(redirect_uri, {"error": "access_denied", "state": state})
-            except ValueError:
-                return JSONResponse({"error": "invalid_request", "error_description": "invalid redirect_uri."}, status_code=400)
-            return RedirectResponse(redirect_url, status_code=302, headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
+            return _redirect_to_client(request.app.state, redirect_uri, {"error": "access_denied", "state": state})
 
     code = storage.store_code(client_id, redirect_uri, code_challenge, code_challenge_method, resource=resource, scope=scope)
-    try:
-        redirect_url = _build_redirect(redirect_uri, {"code": code, "state": state})
-    except ValueError:
-        return JSONResponse({"error": "invalid_request", "error_description": "invalid redirect_uri."}, status_code=400)
-    return RedirectResponse(redirect_url, status_code=302, headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
+    return _redirect_to_client(request.app.state, redirect_uri, {"code": code, "state": state})
 
 
 def _dynamic_client_permitted(app_state, client_id: str) -> bool:
@@ -860,9 +891,12 @@ def _callback_url(app_state) -> str:
     return f"{app_state.base_url}/authorize/callback"
 
 
-def _redirect_to_client(redirect_uri: str, params: dict) -> Response:
+def _redirect_to_client(app_state, redirect_uri: str, params: dict) -> Response:
+    """The only way an authorization response, code or error, reaches a
+    client: it always names its issuer (RFC 9207), which the metadata promises
+    and clients such as ChatGPT require once it does."""
     try:
-        url = _build_redirect(redirect_uri, params)
+        url = _build_redirect(redirect_uri, {**params, "iss": app_state.base_url})
     except ValueError:
         return JSONResponse({"error": "invalid_request", "error_description": "invalid redirect_uri."}, status_code=400)
     return RedirectResponse(url, status_code=302, headers=_NO_STORE)
@@ -882,7 +916,7 @@ async def _begin_upstream_login(request: Request, identity_provider: IdentityPro
         )
     except IdentityError as exc:
         logger.error("authorize: identity provider unavailable: %s", exc)
-        return _redirect_to_client(params["redirect_uri"], {"error": "temporarily_unavailable", "state": params.get("state", "")})
+        return _redirect_to_client(request.app.state, params["redirect_uri"], {"error": "temporarily_unavailable", "state": params.get("state", "")})
 
     storage.store_pending_login(login_state, {
         # The original request, already validated above; replayed verbatim
@@ -950,11 +984,11 @@ async def authorize_callback(request: Request) -> Response:
         # access_denied; the IdP's own description stays in our log.
         logger.info("authorize: identity provider returned %r for client %r: %r",
                     params.get("error"), client_id, params.get("error_description"))
-        return _redirect_to_client(redirect_uri, {"error": "access_denied", "state": client_state})
+        return _redirect_to_client(request.app.state, redirect_uri, {"error": "access_denied", "state": client_state})
 
     upstream_code = params.get("code")
     if not upstream_code:
-        return _redirect_to_client(redirect_uri, {"error": "access_denied", "state": client_state})
+        return _redirect_to_client(request.app.state, redirect_uri, {"error": "access_denied", "state": client_state})
 
     try:
         claims, idp_refresh_token = await identity_provider.complete_login_with_refresh_token(
@@ -962,7 +996,7 @@ async def authorize_callback(request: Request) -> Response:
         )
     except IdentityError as exc:
         logger.warning("authorize: sign-in for client %r refused: %s", client_id, exc)
-        return _redirect_to_client(redirect_uri, {"error": exc.error, "state": client_state})
+        return _redirect_to_client(request.app.state, redirect_uri, {"error": exc.error, "state": client_state})
 
     if identity_provider.recheck_on_refresh and idp_refresh_token is None:
         # Without the IdP's refresh token origo couldn't re-check this grant,
@@ -971,7 +1005,7 @@ async def authorize_callback(request: Request) -> Response:
             "authorize: the IdP issued no refresh_token, which recheck_on_refresh needs; "
             "allow refresh tokens for origo's client at the IdP. Sign-in for client %r refused.", client_id,
         )
-        return _redirect_to_client(redirect_uri, {"error": "server_error", "state": client_state})
+        return _redirect_to_client(request.app.state, redirect_uri, {"error": "server_error", "state": client_state})
 
     # The client may have expired (client_ttl) while the person was away.
     if not storage.client_exists(client_id):
@@ -995,7 +1029,7 @@ async def authorize_callback(request: Request) -> Response:
         # its family; sealed and bound to this code meanwhile.
         key = _code_idp_key(code)
         storage.store_idp_token(key, _sealer(identity_provider).seal(idp_refresh_token, key), 60)
-    return _redirect_to_client(redirect_uri, {"code": code, "state": client_state})
+    return _redirect_to_client(request.app.state, redirect_uri, {"code": code, "state": client_state})
 
 
 def _sealer(identity_provider: IdentityProvider) -> TokenSealer:
