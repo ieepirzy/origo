@@ -1323,7 +1323,7 @@ async def _token_jwt_bearer(request: Request, storage: OAuthStorage, params: dic
             return _no_store({"error": "invalid_scope"}, 400)
         # The client asked for the default OIDC scopes origo advertises, and
         # its issuer granted fewer. Nothing here is gated on them, so grant
-        # what the assertion covers (the response names it) and sign in.
+        # what the assertion covers (possibly nothing) and sign in.
         granted = set(claim_scope.split())
         scope = " ".join(s for s in scope.split() if s in granted)
     if not _validate_scope(scope, state.scopes_supported):
