@@ -33,6 +33,11 @@ logger = logging.getLogger("origo")
 
 _SUPPORTED_AUTH_METHODS = {"none", "client_secret_post", "client_secret_basic"}
 _SUPPORTED_CIMD_AUTH_METHODS = {"none"}
+# Advertised when an IdentityProvider signs people in and the operator listed
+# no scopes of their own: what origo can answer for a signed-in person (email
+# only when origo asks the IdP for it). Only advertised, never enforced, so
+# clients that send other scopes keep working.
+_DEFAULT_OIDC_SCOPES = ["openid", "email"]
 
 async def _read_body_limited(request: Request, max_bytes: int) -> None:
     """Read request body into request._body to cache it for framework parsers, enforcing a max size limit."""
@@ -341,7 +346,9 @@ def _base64url_json(data: dict) -> str:
     return base64.urlsafe_b64encode(encoded).rstrip(b"=").decode()
 
 
-def _signed_id_token(issuer: str, client_id: str, user_claims: UserClaims, ttl: int, private_key: RSAPrivateKey) -> str:
+def _signed_id_token(
+    issuer: str, client_id: str, user_claims: UserClaims, ttl: int, private_key: RSAPrivateKey, nonce: str | None = None
+) -> str:
     now = int(time.time())
     claims = {
         "iss": issuer,
@@ -350,9 +357,11 @@ def _signed_id_token(issuer: str, client_id: str, user_claims: UserClaims, ttl: 
         "iat": now,
         "exp": now + ttl,
     }
+    if nonce:
+        claims["nonce"] = nonce
     _add_scoped_claims(claims, user_claims)
 
-    header = {"alg": "RS256", "typ": "JWT", "kid": "origo-1"}
+    header = {"alg": "RS256", "typ": "JWT", "kid": _signing_key_id(private_key)}
     msg = f"{_base64url_json(header)}.{_base64url_json(claims)}"
 
     sig = private_key.sign(msg.encode(), padding.PKCS1v15(), hashes.SHA256())
@@ -363,10 +372,19 @@ def _signed_id_token(issuer: str, client_id: str, user_claims: UserClaims, ttl: 
 
 # --- Discovery ---
 
+def _advertised_scopes(app_state) -> list[str]:
+    if app_state.scopes_supported:
+        return app_state.scopes_supported
+    identity_provider = app_state.identity_provider
+    if identity_provider is None:
+        return []
+    return [s for s in _DEFAULT_OIDC_SCOPES if s in identity_provider.scopes]
+
+
 async def oauth_metadata(request: Request) -> JSONResponse:
     base_url: str = request.app.state.base_url
     public_registration: bool = request.app.state.public_registration
-    scopes_supported: list[str] = request.app.state.scopes_supported
+    scopes_supported = _advertised_scopes(request.app.state)
     data = {
         "issuer": base_url,
         "authorization_endpoint": f"{base_url}/authorize",
@@ -378,6 +396,8 @@ async def oauth_metadata(request: Request) -> JSONResponse:
         "subject_types_supported": ["public"],
         "id_token_signing_alg_values_supported": ["RS256"],
         "code_challenge_methods_supported": ["S256"],
+        # RFC 9207: _redirect_to_client puts iss on every authorization response.
+        "authorization_response_iss_parameter_supported": True,
         "client_id_metadata_document_supported": True,
         "token_endpoint_auth_methods_supported": ["none", "client_secret_post", "client_secret_basic"],
     }
@@ -394,6 +414,19 @@ def _int_to_base64url(val: int) -> str:
     return base64.urlsafe_b64encode(b).rstrip(b"=").decode('ascii')
 
 
+def _signing_key_id(private_key: RSAPrivateKey) -> str:
+    """The key's RFC 7638 thumbprint. The key is new in every process, so its
+    id must be too: under a fixed kid, a client that cached the JWKS before a
+    restart would check new ID tokens against the old key and refuse them."""
+    pub = private_key.public_key().public_numbers()
+    # Exactly the required members, in lexicographic order, no whitespace.
+    canonical = json.dumps(
+        {"e": _int_to_base64url(pub.e), "kty": "RSA", "n": _int_to_base64url(pub.n)},
+        separators=(",", ":"), sort_keys=True,
+    )
+    return base64.urlsafe_b64encode(hashlib.sha256(canonical.encode()).digest()).rstrip(b"=").decode()
+
+
 async def jwks(request: Request) -> JSONResponse:
     private_key: RSAPrivateKey = request.app.state.private_key
     pub = private_key.public_key().public_numbers()
@@ -402,7 +435,7 @@ async def jwks(request: Request) -> JSONResponse:
         "keys": [
             {
                 "kty": "RSA",
-                "kid": "origo-1",
+                "kid": _signing_key_id(private_key),
                 "use": "sig",
                 "n": _int_to_base64url(pub.n),
                 "e": _int_to_base64url(pub.e)
@@ -414,7 +447,7 @@ async def jwks(request: Request) -> JSONResponse:
 async def protected_resource_metadata(request: Request) -> JSONResponse:
     base_url: str = request.app.state.base_url
     mcp_path: str = request.app.state.mcp_path
-    scopes_supported: list[str] = request.app.state.scopes_supported
+    scopes_supported = _advertised_scopes(request.app.state)
     resource_documentation: str | None = request.app.state.resource_documentation
     data = {
         "resource": f"{base_url}{mcp_path}",
@@ -608,6 +641,19 @@ def _consent_page(params: dict, csrf_token: str) -> HTMLResponse:
     return response
 
 
+def _cimd_auth_methods(metadata: dict) -> set[str]:
+    """The token endpoint auth methods a CIMD client can use. The plural field
+    (MCP SEP-3149; ChatGPT's document) lists them all and wins; the singular
+    one is then only a preference. Without it, the singular field is binding."""
+    if "token_endpoint_auth_methods_supported" in metadata:
+        methods = metadata["token_endpoint_auth_methods_supported"]
+        if not isinstance(methods, list):
+            return set()
+        return {m for m in methods if isinstance(m, str)}
+    method = metadata.get("token_endpoint_auth_method", "none")
+    return {method} if isinstance(method, str) else set()
+
+
 async def _register_cimd_client(app_state, storage: OAuthStorage, client_id: str) -> JSONResponse | None:
     """Fetch and register a CIMD client_id URL's metadata document. Returns
     the refusal to send, or None once the client is registered. Callers check
@@ -618,16 +664,17 @@ async def _register_cimd_client(app_state, storage: OAuthStorage, client_id: str
         return JSONResponse({"error": "unauthorized_client", "error_description": "Invalid client metadata document."}, status_code=401)
 
     redirect_uris = metadata.get("redirect_uris", [])
-    auth_method = metadata.get("token_endpoint_auth_method", "none")
-    if not isinstance(redirect_uris, list) or not redirect_uris or not all(isinstance(u, str) for u in redirect_uris) or auth_method not in _SUPPORTED_CIMD_AUTH_METHODS:
+    if not isinstance(redirect_uris, list) or not redirect_uris or not all(isinstance(u, str) for u in redirect_uris):
         return JSONResponse({"error": "unauthorized_client", "error_description": "CIMD metadata must declare a non-empty redirect_uris list."}, status_code=401)
+    if not _cimd_auth_methods(metadata) & _SUPPORTED_CIMD_AUTH_METHODS:
+        return JSONResponse({"error": "unauthorized_client", "error_description": "CIMD metadata must offer token endpoint auth method 'none' (public client with PKCE)."}, status_code=401)
     if not all(_is_valid_redirect_uri(u, custom_redirect_uri_schemes) for u in redirect_uris):
         return JSONResponse(
             {"error": "unauthorized_client", "error_description": "CIMD redirect_uris " + _redirect_uri_error_description(custom_redirect_uri_schemes)},
             status_code=401,
         )
     try:
-        storage.register_client(client_id, None, redirect_uris, auth_method, metadata)
+        storage.register_client(client_id, None, redirect_uris, "none", metadata)
     except ValueError as e:
         return JSONResponse({"error": "server_error", "error_description": str(e)}, status_code=429)
     return None
@@ -793,18 +840,10 @@ async def authorize(request: Request) -> Response:
 
         approved = params.get("approved", "true")
         if approved != "true":
-            try:
-                redirect_url = _build_redirect(redirect_uri, {"error": "access_denied", "state": state})
-            except ValueError:
-                return JSONResponse({"error": "invalid_request", "error_description": "invalid redirect_uri."}, status_code=400)
-            return RedirectResponse(redirect_url, status_code=302, headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
+            return _redirect_to_client(request.app.state, redirect_uri, {"error": "access_denied", "state": state})
 
     code = storage.store_code(client_id, redirect_uri, code_challenge, code_challenge_method, resource=resource, scope=scope)
-    try:
-        redirect_url = _build_redirect(redirect_uri, {"code": code, "state": state})
-    except ValueError:
-        return JSONResponse({"error": "invalid_request", "error_description": "invalid redirect_uri."}, status_code=400)
-    return RedirectResponse(redirect_url, status_code=302, headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
+    return _redirect_to_client(request.app.state, redirect_uri, {"code": code, "state": state})
 
 
 def _dynamic_client_permitted(app_state, client_id: str) -> bool:
@@ -853,6 +892,8 @@ def _cimd_client_allowed(client_id: str, allowed: frozenset[str]) -> bool:
 # victim's connector (login CSRF). One value per browser, reused across
 # concurrent sign-ins so two tabs don't invalidate each other.
 _LOGIN_COOKIE = "__Host-origo_login"
+# Key under which a code's claims carry the client's nonce to /token.
+_CLIENT_NONCE = "origo_client_nonce"
 _NO_STORE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
 
 
@@ -860,9 +901,12 @@ def _callback_url(app_state) -> str:
     return f"{app_state.base_url}/authorize/callback"
 
 
-def _redirect_to_client(redirect_uri: str, params: dict) -> Response:
+def _redirect_to_client(app_state, redirect_uri: str, params: dict) -> Response:
+    """The only way an authorization response, code or error, reaches a
+    client: it always names its issuer (RFC 9207), which the metadata promises
+    and clients such as ChatGPT require once it does."""
     try:
-        url = _build_redirect(redirect_uri, params)
+        url = _build_redirect(redirect_uri, {**params, "iss": app_state.base_url})
     except ValueError:
         return JSONResponse({"error": "invalid_request", "error_description": "invalid redirect_uri."}, status_code=400)
     return RedirectResponse(url, status_code=302, headers=_NO_STORE)
@@ -882,7 +926,7 @@ async def _begin_upstream_login(request: Request, identity_provider: IdentityPro
         )
     except IdentityError as exc:
         logger.error("authorize: identity provider unavailable: %s", exc)
-        return _redirect_to_client(params["redirect_uri"], {"error": "temporarily_unavailable", "state": params.get("state", "")})
+        return _redirect_to_client(request.app.state, params["redirect_uri"], {"error": "temporarily_unavailable", "state": params.get("state", "")})
 
     storage.store_pending_login(login_state, {
         # The original request, already validated above; replayed verbatim
@@ -894,6 +938,9 @@ async def _begin_upstream_login(request: Request, identity_provider: IdentityPro
         "state": params.get("state", ""),
         "resource": params.get("resource"),
         "scope": params.get("scope", ""),
+        # The client's own nonce, for the id_token origo gives it (OIDC Core
+        # 3.1.3.6); "nonce" below is origo's towards the IdP.
+        "client_nonce": params.get("nonce"),
         # This sign-in's secrets towards the IdP.
         "nonce": nonce,
         "code_verifier": code_verifier,
@@ -950,11 +997,11 @@ async def authorize_callback(request: Request) -> Response:
         # access_denied; the IdP's own description stays in our log.
         logger.info("authorize: identity provider returned %r for client %r: %r",
                     params.get("error"), client_id, params.get("error_description"))
-        return _redirect_to_client(redirect_uri, {"error": "access_denied", "state": client_state})
+        return _redirect_to_client(request.app.state, redirect_uri, {"error": "access_denied", "state": client_state})
 
     upstream_code = params.get("code")
     if not upstream_code:
-        return _redirect_to_client(redirect_uri, {"error": "access_denied", "state": client_state})
+        return _redirect_to_client(request.app.state, redirect_uri, {"error": "access_denied", "state": client_state})
 
     try:
         claims, idp_refresh_token = await identity_provider.complete_login_with_refresh_token(
@@ -962,7 +1009,7 @@ async def authorize_callback(request: Request) -> Response:
         )
     except IdentityError as exc:
         logger.warning("authorize: sign-in for client %r refused: %s", client_id, exc)
-        return _redirect_to_client(redirect_uri, {"error": exc.error, "state": client_state})
+        return _redirect_to_client(request.app.state, redirect_uri, {"error": exc.error, "state": client_state})
 
     if identity_provider.recheck_on_refresh and idp_refresh_token is None:
         # Without the IdP's refresh token origo couldn't re-check this grant,
@@ -971,7 +1018,7 @@ async def authorize_callback(request: Request) -> Response:
             "authorize: the IdP issued no refresh_token, which recheck_on_refresh needs; "
             "allow refresh tokens for origo's client at the IdP. Sign-in for client %r refused.", client_id,
         )
-        return _redirect_to_client(redirect_uri, {"error": "server_error", "state": client_state})
+        return _redirect_to_client(request.app.state, redirect_uri, {"error": "server_error", "state": client_state})
 
     # The client may have expired (client_ttl) while the person was away.
     if not storage.client_exists(client_id):
@@ -988,14 +1035,16 @@ async def authorize_callback(request: Request) -> Response:
         pending["code_challenge_method"],
         resource=pending["resource"],
         scope=pending["scope"],
-        claims=claims,
+        # Travels with the code only: token() takes it out before the claims
+        # become the grant's.
+        claims={**claims, _CLIENT_NONCE: pending["client_nonce"]} if pending.get("client_nonce") else claims,
     )
     if identity_provider.recheck_on_refresh:
         # Waits with the code (single use, 60 s) until /token gives the grant
         # its family; sealed and bound to this code meanwhile.
         key = _code_idp_key(code)
         storage.store_idp_token(key, _sealer(identity_provider).seal(idp_refresh_token, key), 60)
-    return _redirect_to_client(redirect_uri, {"code": code, "state": client_state})
+    return _redirect_to_client(request.app.state, redirect_uri, {"code": code, "state": client_state})
 
 
 def _sealer(identity_provider: IdentityProvider) -> TokenSealer:
@@ -1086,6 +1135,7 @@ async def token(request: Request) -> JSONResponse:
     else:
         return JSONResponse({"error": "unsupported_grant_type"}, status_code=400)
 
+    client_nonce: str | None = None
     client_auth_method = storage.get_client_auth_method(client_id)
     if client_auth_method is None:
         return JSONResponse({"error": "invalid_client"}, status_code=401)
@@ -1124,6 +1174,9 @@ async def token(request: Request) -> JSONResponse:
 
         scope = code_entry.get("scope", "")
         claims = code_entry.get("claims")
+        if claims is not None and _CLIENT_NONCE in claims:
+            claims = dict(claims)
+            client_nonce = claims.pop(_CLIENT_NONCE)
         # New grant: start a fresh token family. Every token rotated from this
         # grant shares the id, so refresh-token reuse can revoke them together.
         token_family = secrets.token_urlsafe(16)
@@ -1180,7 +1233,7 @@ async def token(request: Request) -> JSONResponse:
         # where every token does; the client signs in again.
         return JSONResponse({"error": "invalid_grant", "error_description": "Sign-in required."}, status_code=401)
 
-    return _issue_tokens(request, storage, client_id, resource, scope, token_family, claims)
+    return _issue_tokens(request, storage, client_id, resource, scope, token_family, claims, client_nonce)
 
 
 def _no_store(body: dict, status_code: int = 200) -> JSONResponse:
@@ -1266,7 +1319,13 @@ async def _token_jwt_bearer(request: Request, storage: OAuthStorage, params: dic
             s for s in (claim_scope or "").split() if not supported or s in supported
         )
     elif claim_scope is not None and not set(scope.split()) <= set(claim_scope.split()):
-        return _no_store({"error": "invalid_scope"}, 400)
+        if state.scopes_supported:
+            return _no_store({"error": "invalid_scope"}, 400)
+        # The client asked for the default OIDC scopes origo advertises, and
+        # its issuer granted fewer. Nothing here is gated on them, so grant
+        # what the assertion covers (possibly nothing) and sign in.
+        granted = set(claim_scope.split())
+        scope = " ".join(s for s in scope.split() if s in granted)
     if not _validate_scope(scope, state.scopes_supported):
         return _no_store({"error": "invalid_scope"}, 400)
 
@@ -1390,6 +1449,7 @@ def _issue_tokens(
     scope: str,
     token_family: str,
     claims,
+    client_nonce: str | None = None,
 ) -> JSONResponse:
     try:
         access_token = storage.store_token(client_id, resource=resource, scope=scope, family=token_family, claims=claims)
@@ -1416,6 +1476,7 @@ def _issue_tokens(
             user_claims,
             storage.token_ttl,
             request.app.state.private_key,
+            client_nonce,
         )
 
     return JSONResponse(
