@@ -441,6 +441,34 @@ async def test_keycloak_unreachable_is_retryable_not_a_refusal(http, issuer, key
     assert resp.status_code == 503 and resp.json()["error"] == "temporarily_unavailable"
 
 
+@pytest.mark.parametrize("persisted", [False, True])
+async def test_an_assertion_survives_a_keycloak_outage_but_is_still_single_use(
+    http, issuer, keycloak, tmp_path, persisted
+):
+    """A 503 issues nothing, so it must not spend the assertion: the client's
+    retry presents the same one."""
+    path = str(tmp_path / "origo.db") if persisted else None
+    client = await http(make_provider(issuer, keycloak, storage_path=path))
+    assertion = issuer.assertion()
+    keycloak.down = True
+    for _ in range(2):
+        assert (await grant(client, assertion)).status_code == 503
+    keycloak.down = False
+    assert (await grant(client, assertion)).status_code == 200
+    again = await grant(client, assertion)
+    assert again.status_code == 400 and again.json()["error"] == "invalid_grant"
+
+
+async def test_an_assertion_refused_for_its_person_stays_spent(http, issuer, keycloak):
+    """The identity provider answered: that is a refusal, not an outage."""
+    client = await http(make_provider(issuer, keycloak, idp_kwargs={"allowed_groups": ["admins"]}))
+    assertion = issuer.assertion()
+    assert (await grant(client, assertion)).status_code == 400
+    keycloak.groups["kc-ada"].append({"name": "admins", "path": "/admins"})
+    assert (await grant(client, assertion)).status_code == 400
+    assert (await grant(client, issuer.assertion())).status_code == 200
+
+
 async def test_the_admin_token_is_reused(http, issuer, keycloak):
     client = await http(make_provider(issuer, keycloak))
     for _ in range(3):

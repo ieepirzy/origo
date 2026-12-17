@@ -1330,7 +1330,9 @@ async def _token_jwt_bearer(request: Request, storage: OAuthStorage, params: dic
         return _no_store({"error": "invalid_scope"}, 400)
 
     # Single use, after every check that needs no side effect: a replayed
-    # assertion is refused even though it verifies.
+    # assertion is refused even though it verifies. Claimed before the lookup,
+    # so that of concurrent uses only one goes on; given back below if the
+    # identity provider could not answer.
     replay_key, replay_ttl = managed.replay_key(claims)
     if not storage.claim_once(replay_key, replay_ttl):
         logger.warning("token: jwt-bearer: replayed assertion jti for client %r", client_id)
@@ -1343,6 +1345,8 @@ async def _token_jwt_bearer(request: Request, storage: OAuthStorage, params: dic
         return _no_store({"error": "invalid_grant", "error_description": "No matching account."}, 400)
     except IdentityError as exc:
         logger.error("token: jwt-bearer: identity provider unavailable: %s", exc)
+        # Nothing was issued: the client's retry may present this assertion again.
+        storage.pop_idp_token(replay_key)
         return _no_store({"error": "temporarily_unavailable"}, 503)
     identity["auth_time"] = int(time.time())
 

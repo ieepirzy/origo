@@ -254,7 +254,9 @@ the signature against the pinned issuer's JWKS; `iss`; `aud` is origo's own
 issuer (`base_url`); `client_id` is the client calling `/token`, which must be
 on `cimd_allowed_clients` and declare the grant in its metadata document;
 `exp`, `iat` (no older than `max_assertion_age`, 300 s), `nbf`; `jti` is single
-use (persisted, so replay is refused across restarts); `aud_tenant` when a
+use (persisted, so replay is refused across restarts; an assertion answered
+`503` because the identity provider was unreachable is not spent, so the client
+can retry it); `aud_tenant` when a
 tenant is configured; `resource`, if present, is this server; the email is
 plain ASCII. Non-finite times (`NaN`, `Infinity`) are refused.
 
